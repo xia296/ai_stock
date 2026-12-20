@@ -1,5 +1,5 @@
-streamlit
-akshare
-pandas
-matplotlib
-google-genai
+streamlit>=1.38.0
+akshare>=1.20.45
+pandas>=2.1.0
+matplotlib>=3.8.0
+google-genai>=1.0.0
