@@ -13,7 +13,6 @@ st.set_page_config(page_title="AI 量化游资系统", layout="wide")
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 LLM_MODEL = "gemini-2.5-flash"
 
-# 仅在有效 Key 时初始化客户端
 client = None
 if GEMINI_API_KEY:
     try:
@@ -22,7 +21,7 @@ if GEMINI_API_KEY:
         st.error(f"Gemini API 客户端初始化失败: {e}")
 
 
-# ----------------- I. 基础工具与缓存数据抓取 (Akshare) -----------------
+# ----------------- I. 接口兼容层与缓存数据抓取 (Akshare) -----------------
 
 def _infer_market(symbol: str) -> str:
     """根据 6 位 A 股代码推断市场标识 (sh / sz / bj)"""
@@ -33,69 +32,157 @@ def _infer_market(symbol: str) -> str:
     return "bj"
 
 
+def _call_ak_compat(names, **kwargs):
+    """按顺序尝试新/旧 AKShare 接口名，并兼容常见参数签名差异"""
+    last_exc = None
+    found_any = False
+
+    for name in names:
+        fn = getattr(ak, name, None)
+        if fn is None:
+            continue
+        found_any = True
+
+        # 1) 完整参数尝试
+        try:
+            return fn(**kwargs), name
+        except TypeError as e:
+            last_exc = e
+            # 2) 常见参数名降级（如 symbol -> stock / index）
+            fallback_kwargs = dict(kwargs)
+            if "symbol" in fallback_kwargs and "stock" not in fallback_kwargs:
+                val = fallback_kwargs.pop("symbol")
+                for alt_key in ("stock", "index"):
+                    try:
+                        return fn(**{**fallback_kwargs, alt_key: val}), name
+                    except TypeError as e2:
+                        last_exc = e2
+            # 3) 无参兜底（部分实时快照接口）
+            if not kwargs:
+                try:
+                    return fn(), name
+                except Exception as e3:
+                    last_exc = e3
+        except Exception as e:
+            last_exc = e
+
+    if not found_any:
+        raise AttributeError(f"当前 AKShare 版本未找到任何候选接口: {names}")
+    raise RuntimeError(f"接口 {names} 调用失败: {last_exc}")
+
+
+def _normalize_index_df(df: pd.DataFrame) -> pd.DataFrame:
+    """统一指数日期索引与收盘/成交量列名"""
+    out = df.copy()
+    date_col = next(
+        (c for c in ("日期", "date", "时间", "timestamp") if c in out.columns),
+        None,
+    )
+    if date_col:
+        out[date_col] = pd.to_datetime(out[date_col])
+        out.sort_values(date_col, ascending=True, inplace=True)
+        out.set_index(date_col, inplace=True)
+
+    rename_map = {
+        "close": "收盘",
+        "最新价": "收盘",
+        "volume": "成交量",
+        "成交额": "成交量",
+    }
+    out = out.rename(columns={k: v for k, v in rename_map.items() if k in out.columns})
+
+    if "收盘" not in out.columns:
+        raise KeyError(f"缺少收盘价列，实际列为: {list(out.columns)}")
+    if "成交量" not in out.columns:
+        out["成交量"] = 0
+    return out[["收盘", "成交量"]].tail(90)
+
+
+def _normalize_industry_df(df: pd.DataFrame) -> pd.DataFrame:
+    """统一行业板块列名并取涨幅 Top 15"""
+    out = df.copy()
+    alias_map = {
+        "名称": ["名称", "板块名称", "行业", "name"],
+        "涨跌幅": ["涨跌幅", "涨跌幅(%)", "pct_chg", "change_percent"],
+        "总市值": ["总市值", "总市值(亿)", "market_cap"],
+        "换手率": ["换手率", "换手率(%)", "turnover"],
+    }
+    selected = {}
+    for target, candidates in alias_map.items():
+        matched = next((c for c in candidates if c in out.columns), None)
+        if matched is None:
+            raise KeyError(f"板块接口缺少 {target} 相关列，实际列为: {list(out.columns)}")
+        selected[target] = out[matched]
+
+    norm = pd.DataFrame(selected)
+    norm["涨跌幅"] = pd.to_numeric(norm["涨跌幅"], errors="coerce")
+    return (
+        norm.dropna(subset=["涨跌幅"])
+        .sort_values(by="涨跌幅", ascending=False)
+        .head(15)
+        .reset_index(drop=True)
+    )
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def get_market_summary_data():
     """
-    获取大盘和行业板块数据 (Akshare 双重容错 + 60s 缓存)
+    获取大盘和行业板块数据 (Akshare 兼容调用 + 60s 缓存)
     返回: (index_data, industry_df, logs)
     """
     logs = []
     today = datetime.now().strftime("%Y%m%d")
     start_date_ak = (datetime.now() - pd.Timedelta(days=90)).strftime("%Y%m%d")
 
+    # === 1. 获取上证指数 K 线 (东方财富新接口优先，新浪新接口备用) ===
     index_data = None
-    # === 1. 获取上证指数 K 线 (东方财富优先，新浪备用) ===
     try:
-        index_data = ak.index_zh_a_hist(
-            symbol="000001", period="daily", start_date=start_date_ak, end_date=today
+        raw_df, used_api = _call_ak_compat(
+            ["index_zh_hist_em", "index_zh_a_hist"],
+            symbol="000001",
+            period="daily",
+            start_date=start_date_ak,
+            end_date=today,
         )
-        if index_data is not None and not index_data.empty:
-            if "日期" in index_data.columns:
-                index_data["日期"] = pd.to_datetime(index_data["日期"])
-                index_data.set_index("日期", inplace=True)
-            index_data = index_data[["收盘", "成交量"]]
-            logs.append(("info", "✅ 上证指数数据获取成功 (东方财富)"))
-        else:
-            raise ValueError("东方财富返回空数据")
-    except Exception as e_dfcf:
-        logs.append(("warning", f"东方财富接口异常 ({e_dfcf})，正在切换至新浪财经备用接口..."))
+        if raw_df is None or raw_df.empty:
+            raise ValueError("东方财富指数接口返回空数据")
+        index_data = _normalize_index_df(raw_df)
+        logs.append(("info", f"✅ 上证指数数据获取成功 ({used_api})"))
+    except Exception as e_em:
+        logs.append(("warning", f"东方财富指数接口异常 ({e_em})，切换至新浪备用..."))
         try:
             time.sleep(0.5)
-            index_data = ak.stock_zh_index_daily(symbol="sh000001")
-            if index_data is not None and not index_data.empty:
-                if "date" in index_data.columns:
-                    index_data["date"] = pd.to_datetime(index_data["date"])
-                    index_data.set_index("date", inplace=True)
-                index_data = index_data.rename(columns={"close": "收盘", "volume": "成交量"})
-                index_data = index_data.sort_index().tail(90)[["收盘", "成交量"]]
-                logs.append(("info", "✅ 上证指数数据获取成功 (新浪财经)"))
-            else:
-                raise ValueError("新浪财经返回空数据")
+            raw_df, used_api = _call_ak_compat(
+                ["index_zh_daily_sina", "stock_zh_index_daily"],
+                symbol="sh000001",
+            )
+            if raw_df is None or raw_df.empty:
+                raise ValueError("新浪指数接口返回空数据")
+            index_data = _normalize_index_df(raw_df)
+            logs.append(("info", f"✅ 上证指数数据获取成功 ({used_api})"))
         except Exception as e_sina:
             logs.append(("error", f"获取上证指数失败 (所有接口均已尝试): {e_sina}"))
             index_data = None
 
     # === 2. 获取行业板块实时盘口 ===
     industry_df = None
+    last_board_err = None
     for attempt in range(3):
         try:
-            industry_board = ak.stock_board_industry_spot_em()
-            if industry_board is not None and not industry_board.empty:
-                required_cols = ["名称", "涨跌幅", "总市值", "换手率"]
-                if all(col in industry_board.columns for col in required_cols):
-                    industry_df = (
-                        industry_board[required_cols]
-                        .sort_values(by="涨跌幅", ascending=False)
-                        .head(15)
-                        .reset_index(drop=True)
-                    )
-                    break
-                else:
-                    raise KeyError(f"板块接口缺少预期列，实际列为: {list(industry_board.columns)}")
+            board_raw, used_board_api = _call_ak_compat(
+                ["stock_board_industry_spot_em", "stock_board_industry_summary_ths"]
+            )
+            if board_raw is None or board_raw.empty:
+                raise ValueError("板块接口返回空数据")
+            industry_df = _normalize_industry_df(board_raw)
+            logs.append(("info", f"✅ 行业板块数据获取成功 ({used_board_api})"))
+            break
         except Exception as e:
-            if attempt == 2:
-                logs.append(("warning", f"获取行业板块数据失败: {e}"))
-            time.sleep(0.5)
+            last_board_err = e
+            if attempt < 2:
+                time.sleep(0.5)
+    if industry_df is None:
+        logs.append(("warning", f"获取行业板块数据失败: {last_board_err}"))
 
     return index_data, industry_df, logs
 
@@ -111,26 +198,19 @@ def get_stock_fund_data(symbol: str):
 
     for attempt in range(3):
         try:
-            if hasattr(ak, "stock_fund_flow_individual_hist_em"):
-                # 新接口优先，兼容不同小版本的参数签名
-                try:
-                    fund_data_history = ak.stock_fund_flow_individual_hist_em(
-                        stock=symbol, market=market
-                    )
-                except TypeError:
-                    fund_data_history = ak.stock_fund_flow_individual_hist_em(symbol=symbol)
-            elif hasattr(ak, "stock_individual_fund_flow"):
-                fund_data_history = ak.stock_individual_fund_flow(
-                    stock=symbol, market=market
-                )
-            else:
-                return None, "当前 AKShare 版本未找到可用的个股资金流接口。"
-
+            fund_data_history, _ = _call_ak_compat(
+                ["stock_fund_flow_individual_hist_em", "stock_individual_fund_flow"],
+                stock=symbol,
+                market=market,
+            )
             if fund_data_history is None or fund_data_history.empty:
                 return None, "无法获取资金流历史数据（接口返回为空）。"
 
             df = fund_data_history.copy()
-            date_col = "日期" if "日期" in df.columns else ("date" if "date" in df.columns else None)
+            date_col = next(
+                (c for c in ("日期", "date", "时间") if c in df.columns),
+                None,
+            )
             if date_col:
                 df[date_col] = pd.to_datetime(df[date_col])
                 df.sort_values(date_col, ascending=True, inplace=True)
@@ -142,7 +222,6 @@ def get_stock_fund_data(symbol: str):
             last_error = e
             if attempt < 2:
                 time.sleep(1)
-                continue
 
     return (
         None,
